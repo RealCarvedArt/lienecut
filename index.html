@@ -121,6 +121,30 @@ kbd { font:10px 'Cascadia Code',monospace; background:#eaf0e5; border:1px solid 
 @media(min-width:1000px) { aside { max-height:calc(100dvh - 64px); overflow-y:auto; } .workspace { height:calc(100dvh - 64px); } }
 @media(max-width:760px) { header { padding:16px; flex-wrap:wrap; gap:12px; } .brand { flex-basis:100%; } .pill { flex:1; min-width:0; } main { grid-template-columns:1fr; } .workspace-heading { padding:22px 20px; } .stock { font-size:11px; } #stage { min-height:400px; padding:38px; } #sheetWrap { width:min(100%,270px); } .workspace-footer { padding:14px 20px; flex-wrap:wrap; } aside { border-left:0; } section { padding:22px 20px; } }
 @media(prefers-reduced-motion:reduce) { *,*::before,*::after { transition:none!important; animation:none!important; } }
+select, input[type=text], input[type=color] { min-width:0; max-width:100%; border:1px solid #9daea0; border-radius:5px; background:white; color:var(--ink); font:inherit; min-height:36px; padding:5px; }
+select:focus-visible { outline:3px solid #ba651f; outline-offset:3px; }
+.row select { max-width:63%; font-size:13px; }
+.row input[type=checkbox] { flex:none; }
+#list .image-options { grid-template-columns:repeat(2,minmax(0,1fr)); }
+#list .image-options select { display:block; margin-top:5px; width:100%; }
+#list .image-options .hole-option { color:var(--ink); font-size:12px; }
+#list .image-options .fill-label { grid-column:auto; }
+#list .image-options .nodes { grid-column:1/-1; }
+#list .image-options .reset { grid-column:1/-1; padding:0; }
+#list .image-options input[type=color] { padding:3px; }
+#templateBtn { float:right; }
+#profileNote, #printerPill, dialog { overflow-wrap:anywhere; }
+dialog.studio { color:var(--ink); background:var(--paper); width:min(490px,94vw); padding:24px; border:1px solid var(--line); border-radius:10px; }
+dialog.studio::backdrop { background:#16272188; }
+.studio h2 { margin-top:0; }
+.studio .btns { margin-top:18px; }
+.studio .row { border-bottom:1px solid var(--line); padding-bottom:10px; }
+.studio .row label { min-width:0; }
+.studio input[type=number] { width:80px; }
+.studio .status { color:#754012; }
+#queueList .row { flex-wrap:wrap; }
+#queueList small { width:100%; }
+@media(max-width:760px) { header .pill { flex-basis:100%; } }
 </style>
 </head>
 <body>
@@ -128,6 +152,7 @@ kbd { font:10px 'Cascadia Code',monospace; background:#eaf0e5; border:1px solid 
 <header>
   <div class="brand"><span class="brandmark" aria-hidden="true">L</span><div><h1>LieneCut</h1><p>YOUR STICKER STUDIO</p></div></div>
   <span id="printerPill" class="pill" role="status"><span class="dot" aria-hidden="true"></span><span id="printerText">Printer not connected</span></span>
+  <select id="transport" aria-label="Printer connection"><option value="usb">USB</option><option value="classic">Bluetooth Classic</option><option value="ble">Bluetooth LE</option></select>
   <button id="connectBtn" class="btn" aria-describedby="connectionHelp">Connect printer</button>
 </header>
 <main>
@@ -148,13 +173,22 @@ kbd { font:10px 'Cascadia Code',monospace; background:#eaf0e5; border:1px solid 
       <div class="btns"><button id="addBtn" class="btn">+ Add images</button><button id="arrangeBtn" class="btn" title="Fit every image, rotating or shrinking proportionally when needed">Arrange</button><button id="clearBtn" class="btn">Clear</button></div>
       <input id="file" type="file" accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg" multiple hidden>
       <p id="importStatus" class="hint" role="status">Add individual stickers or a complete sheet.</p>
+      <button id="templateBtn" class="list-toggle">Draw template</button>
       <button id="toggleArtwork" class="list-toggle" aria-controls="list" aria-expanded="false">Expand list</button>
       <ul id="list" aria-label="Your artwork"></ul>
     </section>
     <section>
       <div class="section-title"><span class="step">02</span><h2>Printer settings</h2></div>
+      <div id="devices" hidden>
+        <div class="row"><label for="printer">Printer</label><select id="printer"></select></div>
+        <div class="btns"><button id="addPrinter" class="btn">Add printer</button><button id="calibrate" class="btn">Calibrate cut</button></div>
+      </div>
+      <div class="row"><label for="material">Material</label><select id="material"></select></div>
+      <button id="newMaterial" class="list-toggle">+ Custom material</button>
+      <div class="row"><label for="mode">Cut type</label><select id="mode"><option value="kiss">Kiss cut</option><option value="perf">Contour perf-cut</option></select></div>
       <div class="row"><label for="kp">Knife pressure</label><input id="kp" type="number" min="1" max="100" step="1" aria-describedby="pressureHelp"></div>
       <p id="pressureHelp" class="hint">42 is the stock setting for Liene sticker paper.</p>
+      <p id="profileNote" class="hint"></p>
       <div class="row"><label for="showCut">Show cut outline</label><input id="showCut" type="checkbox" checked></div>
       <div class="btns"><button id="autoCutBtn" class="btn" hidden>Use automatic outlines</button></div>
       <p id="cutFileInfo" class="hint" role="status" hidden></p>
@@ -163,19 +197,57 @@ kbd { font:10px 'Cascadia Code',monospace; background:#eaf0e5; border:1px solid 
     <section>
       <div class="section-title"><span class="step">03</span><h2>Make it real</h2></div>
       <button id="printBtn" class="btn primary wide" aria-describedby="printHint" disabled>Print &amp; cut sheet</button>
+      <button id="bulk" class="btn wide export-buttons">Bulk print saved designs</button>
       <p id="printHint" role="status">Connect your printer to start.</p>
       <div class="btns export-buttons"><button id="cancelBtn" class="btn" hidden>Cancel job</button><button id="saveProjectBtn" class="btn" disabled>Save project</button><button id="openProjectBtn" class="btn">Open project</button></div>
       <input id="projectFile" type="file" accept=".lienecut" hidden>
       <p class="hint">One .lienecut file keeps your images, layout and cut settings for later.</p>
       <div id="progress" role="progressbar" aria-label="File upload to printer" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><div></div></div>
       <div id="jobText" class="small" role="status"></div>
-      <p id="connectionHelp" class="hint">Connect the PixCut S1 by USB, then choose it in your browser. Close other printer apps first.</p>
+      <p id="connectionHelp" class="hint">Close other printer apps before connecting. For Bluetooth Classic, pair your printer in Windows first.</p>
       <div id="usbNote" class="warn small" hidden></div>
       <p id="notice" class="small" role="status"></p>
     </section>
     <section class="shortcuts" aria-labelledby="shortcutsTitle"><div class="section-title"><h2 id="shortcutsTitle">Keyboard shortcuts</h2></div><p id="keyboardHelp">Select an artwork name to edit on the sheet. Drag the round handle above the artwork to freely rotate.<br><kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd> Move 1 mm · <kbd>Shift</kbd> Move 5 mm<br><kbd>R</kbd> Rotate · <kbd>D</kbd> Duplicate · <kbd>Del</kbd> Remove<br><kbd>Ctrl</kbd> + <kbd>V</kbd> Paste an image</p></section>
   </aside>
 </main>
+<template id="inspector">
+  <label>Border color<input class="border-color" type="color"></label>
+  <label>Position<select class="position"><option value="outside">Outside</option><option value="center">Centered</option><option value="inside">Inside</option></select></label>
+  <button class="btn nodes">Edit cutlines</button>
+  <button class="list-toggle reset" hidden>Reset to automatic outline</button>
+  <label class="hole-option fill-label"><input class="fill" type="checkbox">Fill background</label>
+  <input class="fill-color" type="color" aria-label="Background color">
+  <label class="hole-option"><input type="checkbox" class="crop">Crop to cut path</label>
+</template>
+<dialog class="studio" id="calDialog" aria-labelledby="calTitle">
+  <h2 id="calTitle">Cut calibration</h2>
+  <p id="calInfo"></p>
+  <div id="calStart">
+    <p>1. Load one 4 × 7 in sticker sheet. The test uses kiss pressure and measures the current alignment without software correction.</p>
+    <button class="btn primary wide" id="testPrint">Print &amp; cut test sheet</button>
+    <button class="list-toggle" id="measure">I have a LieneCut test sheet</button>
+  </div>
+  <div id="calMeasure" hidden>
+    <p>2. Keep the title at the top. Read each cut to the nearest 0.1 mm between −5 and +5. Center is zero. Left and up are negative.</p>
+    <div id="readings"></div>
+    <p id="correction" role="status"></p>
+    <button class="btn primary wide" id="applyCal">Save alignment</button>
+  </div>
+  <p class="hint">LieneCut shifts the cuts for this printer on this computer. Firmware stays unchanged.</p>
+  <p class="status" id="calStatus" role="status"></p>
+  <div class="btns"><button id="clearCal" class="btn">Reset alignment</button><button class="btn" id="closeCal">Close</button></div>
+</dialog>
+<dialog class="studio" id="bulkDialog" aria-labelledby="bulkTitle">
+  <h2 id="bulkTitle">Bulk print</h2>
+  <p>Queue 1–999 sheets per saved design. Load matching material in every listed printer. Each uses its own saved pressure and alignment.</p>
+  <p id="queueDevices"></p>
+  <input id="bulkFiles" type="file" multiple accept=".lienecut" hidden>
+  <button id="queueAdd" class="btn wide">+ Add .lienecut designs</button>
+  <div id="queueList"></div>
+  <p id="queueStatus" role="status"></p>
+  <div class="btns"><button class="btn" id="queueClose">Close</button><button class="btn primary" id="queueStart">Start queue</button></div>
+</dialog>
 <!--APP-->
 </body>
 </html>

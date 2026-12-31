@@ -1,7 +1,8 @@
 // Sheet raster -> PLT cut file. Pure (no DOM), so it runs in the browser and under node tests.
 import { generateCutPath } from '../vendor/pixcut-trace/generate.ts';
 import { encodePlt, pltStats, parsePlt } from '../vendor/pixcut-trace/plt.ts';
-import { pathToPixels } from '../vendor/pixcut-trace/transform.ts';
+import { pathToPixels, pathToUnits } from '../vendor/pixcut-trace/transform.ts';
+import { bbox } from './layout.js';
 import { SHEET } from './protocol.js';
 
 export const CUT_DEFAULTS = {
@@ -63,14 +64,82 @@ export function padToRaster(raster) {
   return { width: rasterW, height: rasterH, data: out };
 }
 
-/** Combine already-positioned per-image paths into one printer job. */
-export function combineCuts(cuts, knifePressure) {
+// Editor points stay relative to the original unrotated bitmap through resize and rotation.
+export function stickerPaths(k, contours) {
+  const b = bbox(k), angle = -k.rot * Math.PI / 180;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return contours.flatMap(({outer,inners,open}) => [outer,...inners].map(poly => ({
+    closed:!open, points:poly.map(p => {
+      const x = p.x - k.x - b.w/2, y = p.y - k.y - b.h/2;
+      return [.5 + (x*c-y*s)/(k.sw*k.s*k.stretchX), .5 + (x*s+y*c)/(k.sh*k.s*k.stretchY)];
+    })
+  })));
+}
+
+export function customCut(k) {
+  const b = bbox(k), angle = k.rot * Math.PI / 180;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const contours = k.cutlines.map(({closed,points}) => ({
+    open:!closed, inners:[], outer:points.map(([u,v]) => {
+      const x = (u-.5)*k.sw*k.s*k.stretchX, y = (v-.5)*k.sh*k.s*k.stretchY;
+      return {x:k.x+b.w/2+x*c-y*s, y:k.y+b.h/2+x*s+y*c};
+    })
+  }));
+  const paths = contours.map(({open,outer}) => pathToUnits(open ? outer : [...outer,outer[0]], SHEET.w,SHEET.h,{scaleRatio:1,clip:false}));
+  return {contours,paths};
+}
+
+// 40 plotter units/mm. Carry dash position across corners and leave a bridge at the seam.
+export function perforate(path) {
+  const distance = (p,q) => Math.hypot(p.x-q.x,p.y-q.y);
+  const length = path.reduce((sum,p,i) => i ? sum+distance(path[i-1],p) : 0,0);
+  if (length < 4) throw new Error('Cut path is too short to perforate.');
+  const dash = length / Math.ceil(length/322) - 2;
+  const runs = [];
+  let run = [path[0]], left = dash;
+  for (let i=1; i<path.length; i++) {
+    const a = path[i-1], b = path[i], len = distance(a,b);
+    let at = 0;
+    while (len-at > 1e-7) {
+      const step = Math.min(left,len-at);
+      at += step;
+      left -= step;
+      const p = {x:Math.round(a.x+(b.x-a.x)*at/len), y:Math.round(a.y+(b.y-a.y)*at/len)};
+      if (run && distance(run.at(-1),p)) run.push(p);
+      if (left < 1e-7) {
+        if (run?.length > 1) runs.push(run);
+        run = run ? null : [p];
+        left = run ? dash : 2;
+      }
+    }
+  }
+  return runs;
+}
+
+export function combineCuts(cuts, knifePressure, perf = false) {
   validateCutSettings({...CUT_DEFAULTS, knifePressure});
-  const paths = cuts.flatMap(c => c.paths);
+  let paths = cuts.flatMap(c => c.paths);
   const contours = cuts.flatMap(c => c.contours);
   if (!paths.length) return { plt: '', paths, contours, stats: null };
+  let travel = 0;
+  for (const path of paths) for (const [i,p] of path.entries()) {
+    if (p.x < 0 || p.x > 4064 || p.y < 0 || p.y > 7112) throw new Error('Move custom cuts inside the sheet.');
+    if (i) travel += Math.hypot(p.x-path[i-1].x,p.y-path[i-1].y);
+  }
+  if (perf) {
+    if (travel > 322 * 32000) throw new Error('Too many perforations for one sheet.');
+    paths = paths.flatMap(perforate);
+  }
   const document = { knifePressure, paths };
   return { plt: encodePlt(document), paths, contours, stats: pltStats(document) };
+}
+
+export function alignedCut(cut, {dx=0,dy=0} = {}) {
+  if (!dx && !dy) return cut;
+  if (![dx,dy].every(n => Number.isFinite(n) && Math.abs(n)<=5)) throw new Error('Invalid alignment.');
+  const doc = parsePlt(cut.plt);
+  doc.paths = doc.paths.map(path => path.map(p => ({x:p.x+Math.round(40*dx),y:p.y-Math.round(40*dy)})));
+  return importCut(encodePlt(doc));
 }
 
 /** Import only the PixCut dialect, preserving coordinates and pressure exactly. */

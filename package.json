@@ -1,7 +1,7 @@
 {
   "name": "lienecut",
-  "version": "1.1.1",
-  "description": "Print and kiss-cut transparent PNG sticker sheets on a Liene PixCut S1, straight from the browser over WebUSB",
+  "version": "1.2.0",
+  "description": "Local sticker design, printing and contour cutting for the Liene PixCut S1",
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "build": "node build.mjs",
@@ -13,15 +13,16 @@
   "devDependencies": {
     "axe-core": "4.14.0",
     "esbuild": "0.25.10",
+    "onnxruntime-web": "1.31.1",
     "puppeteer-core": "25.16.0",
     "usb": "2.14.0"
   },
   "private": true,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/LTKMN/brencut.git"
+    "url": "git+https://github.com/RealCarvedArt/lienecut.git"
   },
-  "homepage": "https://brencut.brennan.computer",
+  "homepage": "https://github.com/RealCarvedArt/lienecut",
   "engines": {
     "node": ">=22.18.0"
   }

@@ -8,9 +8,11 @@ Updated 2026-10-29. Scope: local personal use. Purpose/basis below describes use
 | brencut.marginMm, brencut.kp, brencut.cutHoles, brencut.showCut | Necessary saved preferences | Origin localStorage | Until site data cleared; old namespace deliberately preserved |
 | Current import/printer error notice | Explain failures and recovery | Visible tab DOM; may identify a failed source file | Replaced by subsequent notice or cleared with Clear, including on an empty sheet; no session log |
 | Model, SKU, firmware/hardware/media/job status | Compatibility/status | USB to browser memory and current status UI | Page lifetime; no raw event log |
-| USB permission | User-authorized device access | Browser-managed | Disconnect does not revoke; revoke in browser site/USB permissions |
+| USB, Bluetooth and serial permissions | User-authorized device access | Browser-managed | Revoke in browser site permissions and remove OS pairing if needed |
+| Device identifiers, pressure settings, alignment and material names | Apply each printer's profile | Origin localStorage | Clear site data to remove profiles |
+| Bulk queue files and prepared sheets | User-selected designs for the connected printers | Tab memory | Remove queued rows or close the tab |
 | .lienecut project with embedded artwork, original backgrounds, layout/settings and optional legacy cut paths | Explicit Save project / Open project | User download folder and browser during use | User manages file retention/deletion; Clear does not delete downloaded files |
-| JPEG, PLT, random document name, fixed protocol constants | Explicit print/cut | Browser to physical printer over USB | Printer retention unknown; cannot guarantee deletion |
+| JPEG, PLT and protocol metadata | Explicit print/cut | Browser to physical printers over USB or Bluetooth | Printer retention unknown |
 
 No artwork is sent to the local HTTP server. Previously granted devices may reconnect automatically. Clear removes current artwork and notices; it preserves saved preferences and USB permission. Manage those through browser site settings and exported files through the operating system. Dropping references lets the browser reclaim memory; this is not a forensic secure-erasure guarantee.
 

@@ -6,6 +6,8 @@ Launching the same version again reuses its running server. A different app or b
 
 Use **Save project** before closing/reloading the browser. Later, use **Open project** to restore images, positions, sizes, rotation, borders, holes, and pressure. Save files are local downloads and may contain original image pixels retained for Restore original; delete them through your operating system when no longer needed.
 
-Connect the PixCut S1 by USB, close other printer applications, and choose Connect printer in Chrome or Edge. Keep the tab open during printing. Cancellation stops further transfers and requests device cancellation, but cannot undo a cut or interrupt a USB operation already in flight.
+Close other printer applications. Choose USB, Bluetooth Classic or Bluetooth LE and select Connect printer. Pair Classic in Windows first. Review printer identities, loaded material and pressures before printing. Keep the window open until the job finishes. Cancellation cannot undo a cut or interrupt an in-flight USB transfer.
+
+Read README.md for the cutline editor, local alignment wizard, per-printer settings and bulk jobs. Keep copies of older designs. New saves use project version 2.
 
 Build from source: `npm ci`, `npm test`, `npm run build`, then `npm start`. Physical printer behavior and alignment have not been independently verified.
