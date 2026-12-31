@@ -44,8 +44,12 @@ async function segment(image) {
   return { data, removed };
 }
 
-self.onmessage = async ({ data: image }) => {
+self.onmessage = async event => {
+  // Chrome delivers the dedicated worker's private channel with an empty origin and no source.
+  if (event.origin !== '' || event.source !== null || !event.isTrusted) return;
   try {
+    const image = event.data;
+    if (!(image instanceof ImageData) || image.width * image.height > 16000000) throw new Error('Invalid image');
     const result = await segment(image);
     self.postMessage(result, [result.data.buffer]);
   } catch {
