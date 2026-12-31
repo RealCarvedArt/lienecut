@@ -4,6 +4,6 @@ Report vulnerabilities through [GitHub private vulnerability reporting](https://
 
 The current localhost release is the supported release line. The maintainer triages reports and publishes fixes through GitHub releases; no response-time guarantee is offered.
 
-LieneCut serves only loopback HTTP and processes artwork locally. Explicit printing transfers artwork to the selected USB printer. Downloaded projects contain artwork, including original pixels retained for background restoration; delete these files using your operating system. Printer-side retention is unknown.
+LieneCut serves only loopback HTTP and processes artwork locally. Explicit printing transfers artwork to the listed USB or Bluetooth printers. Browser site data includes device identifiers for pressure and alignment settings. Downloaded projects include original pixels retained for background restoration. Printer-side retention is unknown.
 
 Never use testing to send firmware, calibration, factory, or property-setting commands. Automated checks use synthetic images and fake or unavailable USB. Physical print, cancellation, and alignment require operator validation.

@@ -171,7 +171,7 @@ export class PixCut {
   }
 
   async identify() {
-    return this.getProps(['model', 'sku', 'firmware-revision', 'hardware-revision', 'media-size']);
+    return this.getProps(['model', 'sku', 'firmware-revision', 'hardware-revision', 'media-size', 'serial-number']);
   }
 
   async jobInfo(jobId) {

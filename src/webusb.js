@@ -70,11 +70,11 @@ class InPipe {
   }
 }
 
-/** Already-permitted printer, without a prompt. */
+/** Already-permitted printers, without a prompt. */
 export async function findGranted() {
-  if (!supported()) return null;
+  if (!supported()) return [];
   const devs = await navigator.usb.getDevices();
-  return devs.find((d) => d.vendorId === VID && d.productId === PID) ?? null;
+  return devs.filter((d) => d.vendorId === VID && d.productId === PID);
 }
 
 /** Ask the user to pick the printer (must be called from a click). */

@@ -2,7 +2,8 @@ import { alphaRuns } from './layout.js';
 import { importCut, CUT_DEFAULTS } from './cut.js';
 
 const MAX_BYTES = 100 * 1024 * 1024;
-const fields = ['name', 'sw', 'sh', 's', 'rot', 'x', 'y', 'stretchX', 'stretchY', 'marginMm', 'cutHoles', 'linked', 'sheet', 'backgroundTolerance'];
+const fields = ['name', 'sw', 'sh', 's', 'rot', 'x', 'y', 'stretchX', 'stretchY', 'marginMm', 'cutHoles', 'linked', 'sheet', 'backgroundTolerance',
+  'cutlines', 'borderColor', 'borderPosition', 'fillColor', 'crop', 'template'];
 const fail = () => { throw new Error('Invalid LieneCut project.'); };
 const number = (v, min, max) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
 
@@ -18,7 +19,7 @@ async function imageData(bitmap) {
 export async function saveProject(items, settings, importedCut) {
   // Snapshot metadata before asynchronous image encoding so edits cannot mix layouts.
   const snapshot = items.map(k => ({values:Object.fromEntries(fields.filter(f => k[f] !== undefined).map(f => [f,k[f]])), bmp:k.bmp, original:k.originalBackground?.bmp}));
-  const project = {format:'LieneCut',version:1,settings:{knifePressure:settings.knifePressure,showCut:settings.showCut},
+  const project = {format:'LieneCut',version:2,settings:{knifePressure:settings.knifePressure,showCut:settings.showCut,mode:settings.mode,material:settings.material},
     importedCut: importedCut ? {name:importedCut.name,plt:importedCut.plt} : null, artwork:[]};
   for (const item of snapshot) {
     project.artwork.push({...item.values,image:await imageData(item.bmp), ...(item.original ? {originalImage:await imageData(item.original)} : {})});
@@ -32,9 +33,11 @@ export async function saveProject(items, settings, importedCut) {
 export function validateProject(text) {
   if (text.length > MAX_BYTES) throw new Error('Project exceeds the 100 MB limit.');
   const p = JSON.parse(text);
-  if (!p || p.format !== 'LieneCut' || p.version !== 1 || !Array.isArray(p.artwork) || p.artwork.length > 500) fail();
+  if (!p || p.format !== 'LieneCut' || ![1,2].includes(p.version) || !Array.isArray(p.artwork) || p.artwork.length > 500) fail();
   if (!p.settings || !number(p.settings.knifePressure,1,100) || !Number.isInteger(p.settings.knifePressure) || typeof p.settings.showCut !== 'boolean') fail();
-  let pixels=0;
+  if (p.version === 2 && (!['kiss','perf'].includes(p.settings.mode) || typeof p.settings.material !== 'string' ||
+    !p.settings.material.trim() || p.settings.material.length > 60)) fail();
+  let pixels=0, nodes=0;
   for (const k of p.artwork) {
     if (!k || typeof k.name !== 'string' || k.name.length > 1000) fail();
     if (!Number.isInteger(k.sw) || !Number.isInteger(k.sh) || !number(k.sw,1,16000) || !number(k.sh,1,16000) || k.sw*k.sh > 16000000) throw new Error('Project images must be at most 16 megapixels each.');
@@ -44,6 +47,23 @@ export function validateProject(text) {
     if (!number(k.rot,-360,360) || !number(k.marginMm,0,10)) fail();
     if (typeof k.cutHoles !== 'boolean' || typeof k.linked !== 'boolean' || (k.sheet !== undefined && typeof k.sheet !== 'boolean')) fail();
     if (k.backgroundTolerance !== undefined && !number(k.backgroundTolerance,0,100)) fail();
+    for (const color of [k.fillColor,k.borderColor]) {
+      if (color !== undefined && (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) fail();
+    }
+    if (k.borderPosition !== undefined && !['inside','center','outside'].includes(k.borderPosition)) fail();
+    if (k.crop !== undefined && typeof k.crop !== 'boolean') fail();
+    if (k.template !== undefined && (k.template !== true || !k.cutlines)) fail();
+    if (k.cutlines !== undefined) {
+      if (!Array.isArray(k.cutlines) || !k.cutlines.length || k.cutlines.length > 1000) fail();
+      let count=0;
+      for (const path of k.cutlines) {
+        if (!path || typeof path.closed !== 'boolean' || !Array.isArray(path.points) || path.points.length < (path.closed ? 3 : 2)) fail();
+        count += path.points.length;
+        if (count > 20000 || path.points.some(pt => !Array.isArray(pt) || pt.length !== 2 || !pt.every(n=>number(n,-1000,1001)))) fail();
+      }
+      nodes += count;
+      if (nodes > 100000 || ((k.fillColor || k.crop) && !k.cutlines.some(path=>path.closed))) fail();
+    }
     for (const image of [k.image,...(k.originalImage !== undefined ? [k.originalImage] : [])]) {
       if (typeof image !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(image)) fail();
       const header = Uint8Array.from(atob(image.slice(22,66)), c=>c.charCodeAt(0));
@@ -79,6 +99,8 @@ export async function openProject(file) {
       if (k.originalImage) item.originalBackground=await decode(k.originalImage,k);
       items.push(item);
     }
-    return {items,settings:project.settings,importedCut:project.importedCut ? {...importCut(project.importedCut.plt),name:project.importedCut.name} : null};
+    const {knifePressure,showCut,mode,material}=project.settings;
+    return {items,settings:{knifePressure,showCut,mode:project.version===1?'kiss':mode,material:project.version===1?'Liene sticker sheets':material},
+      importedCut:project.importedCut ? {...importCut(project.importedCut.plt),name:project.importedCut.name} : null};
   } catch(e) { for(const bmp of bitmaps) bmp.close(); throw e; }
 }

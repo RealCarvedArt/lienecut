@@ -11,14 +11,28 @@ try {
  await page.evaluateOnNewDocument(()=>Object.defineProperty(navigator,'usb',{value:undefined}));
  await page.setViewport({width:1440,height:1000});
  await page.goto(`http://127.0.0.1:${server.address().port}`);
- await page.evaluate(async()=>{
-   const c=document.createElement('canvas');c.width=c.height=200;const g=c.getContext('2d');
-   g.fillStyle='white';g.fillRect(0,0,200,200);g.fillStyle='#e02020';g.beginPath();g.arc(100,100,60,0,Math.PI*2);g.fill();
-   const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',.95));const dt=new DataTransfer();dt.items.add(new File([blob],'subject.jpg',{type:'image/jpeg'}));
-   const el=document.querySelector('#file');el.files=dt.files;el.dispatchEvent(new Event('change'));
- });
- await page.waitForFunction(()=>!document.querySelector('#saveProjectBtn').disabled);
+ const loadDisk=async gradient=>{
+   await page.evaluate(async gradient=>{
+     const c=document.createElement('canvas');c.width=c.height=200;const g=c.getContext('2d');
+     const sky=g.createLinearGradient(0,0,200,200);
+     sky.addColorStop(0,'black');sky.addColorStop(.55,'#88c5ef');sky.addColorStop(1,'#ffcd6e');
+     g.fillStyle=gradient?sky:'white';g.fillRect(0,0,200,200);g.fillStyle='#e02020';g.beginPath();g.arc(100,100,60,0,Math.PI*2);g.fill();
+     const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',.95));const dt=new DataTransfer();dt.items.add(new File([blob],'subject.jpg',{type:'image/jpeg'}));
+     const el=document.querySelector('#file');el.files=dt.files;el.dispatchEvent(new Event('change'));
+   },gradient);
+   await page.waitForFunction(()=>!document.querySelector('#saveProjectBtn').disabled);
+ };
  const width=()=>page.$eval('input[aria-label^="Width"]',el=>Number(el.value));
+ await page.setOfflineMode(true);
+ await loadDisk(true);
+ const originalWidth=await width();
+ await page.click('button[aria-label^="Remove background"]');
+ await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(el=>el.textContent==='Restore original')&&!document.querySelector('#saveProjectBtn').disabled);
+ const isolated=await width();
+ assert.ok(isolated>originalWidth*.55 && isolated<originalWidth*.65,'offline model isolates a disk on a multicolored gradient');
+ await page.setOfflineMode(false);
+ await page.reload();
+ await loadDisk(false);
  const before=await width();
  await page.click('button[aria-label^="Remove background"]');
  await page.waitForFunction(()=>document.querySelector('#importStatus').textContent.includes('Removing background'));
@@ -46,5 +60,5 @@ try {
  await page.setViewport({width:320,height:800});
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
  assert.deepEqual(errors,[]);
- console.log('JPEG background removal, silhouette/cut refresh, adjustable tolerance, exact restore and mobile layout passed.');
+ console.log('Offline segmentation, JPEG background removal, silhouette/cut refresh, adjustable tolerance, exact restore and mobile layout passed.');
 } finally {await browser.close();server.close();}

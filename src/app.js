@@ -1,8 +1,13 @@
 import { validateImageBytes, MAX_IMAGE_BYTES } from './image-input.js';
 import { saveProject, openProject } from './project.js';
 import { PixCut, SHEET, MAX_JPEG_BYTES, describeAlerts } from './protocol.js';
-import { traceSheet, combineCuts, snapshotPrint, CUT_DEFAULTS } from './cut.js';
+import { stickerPaths, snapshotPrint, combineCuts, alignedCut, CUT_DEFAULTS } from './cut.js';
+import { outlinePath, outerMargin, drawStickers, clearMask, traceArtwork as traceItems } from './artwork.js';
+import { editCutlines } from './nodes.js';
+import { segmentBackground } from './segment.js';
 import * as usb from './webusb.js';
+import * as wireless from './wireless.js';
+import { presets, pressure, correction, testSheet, dispatch } from './printing.js';
 import { removeBackground } from './background.js';
 import { bbox, outerBounds, hitSticker, packStickers, alphaRuns } from './layout.js';
 
@@ -16,9 +21,10 @@ const A = '#236348', D = '#202c29';
 /* ═══ settings ═══ */
 const store = {
   get(k, d) { try { const v = localStorage.getItem('brencut.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('brencut.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
+  set(k, v) { try { localStorage.setItem('brencut.' + k, JSON.stringify(v)); } catch { showError('Local storage unavailable. Changes will not persist.'); } },
 };
 const settings = {
+  mode:'kiss', material:'Liene sticker sheets',
   marginMm: store.get('marginMm', CUT_DEFAULTS.marginMm),
   knifePressure: store.get('kp', CUT_DEFAULTS.knifePressure), // key renamed when the default moved 1 -> 42
   cutHoles: store.get('cutHoles', CUT_DEFAULTS.cutHoles),
@@ -38,7 +44,7 @@ let importing = 0;
 let compactArtwork = true;
 let backgroundBusy = false;
 let projectBusy = false;
-const borderPx = k => Math.ceil(k.marginMm * PX_PER_MM);
+const borderPx = k => Math.ceil(outerMargin(k) * PX_PER_MM);
 const insetPx = k => EDGE + borderPx(k);
 
 function overlaps(x, y, w, h, others, k) {
@@ -121,7 +127,7 @@ async function trimmed(bmp) {
 }
 
 async function addFiles(files) {
-  if (printing || projectBusy || importing) return;
+  if (printing || projectBusy || importing || backgroundBusy || document.querySelector('dialog[open]')) return;
   if (files.length > 100 || files.reduce((n,f)=>n+f.size,0) > 100*1024*1024) { showError('Import at most 100 images / 100 MB at once.'); return; }
   const project = files.find(f => /\.lienecut$/i.test(f.name));
   if (project) { await loadProject(project); return; }
@@ -184,31 +190,13 @@ const vg = view.getContext('2d');
 const comp = new OffscreenCanvas(SHEET.w, SHEET.h);
 const cg = comp.getContext('2d', { willReadFrequently: true });
 
-function drawStickers(g, items = stickers) {
-  for (const k of items) {
-    const b = bbox(k);
-    g.save();
-    g.translate(k.x + b.w / 2, k.y + b.h / 2);
-    g.rotate((k.rot * Math.PI) / 180);
-    g.imageSmoothingQuality = 'high';
-    g.drawImage(k.bmp, (-k.sw * k.s * (k.stretchX ?? 1)) / 2, (-k.sh * k.s * (k.stretchY ?? 1)) / 2, k.sw * k.s * (k.stretchX ?? 1), k.sh * k.s * (k.stretchY ?? 1));
-    g.restore();
-  }
-}
+const traceArtwork = (items=stickers) => traceItems(items,settings);
 
 let importedCut = null;
 let cut = null; // last trace result
 let cutStale = true;
 let dragPreview = null;
 
-function outlinePath(contours) {
-  const path = new Path2D();
-  for (const c of contours) for (const poly of [c.outer, ...c.inners]) {
-    poly.forEach((p, i) => i ? path.lineTo(p.x + .5, p.y + .5) : path.moveTo(p.x + .5, p.y + .5));
-    if (!c.open) path.closePath();
-  }
-  return path;
-}
 function strokeOutline(path, dx = 0, dy = 0, angle = 0, cx = 0, cy = 0) {
   vg.save(); vg.translate(dx, dy);
   vg.translate(cx, cy); vg.rotate(angle * Math.PI / 180); vg.translate(-cx, -cy); vg.lineJoin = 'round';
@@ -220,7 +208,7 @@ function strokeOutline(path, dx = 0, dy = 0, angle = 0, cx = 0, cy = 0) {
 function render() {
   vg.fillStyle = '#fff';
   vg.fillRect(0, 0, SHEET.w, SHEET.h);
-  drawStickers(vg);
+  drawStickers(vg, stickers);
 
   // printable-area guide
   vg.save();
@@ -272,18 +260,6 @@ function compositeRaster(items = stickers) {
   drawStickers(cg, items);
   const img = cg.getImageData(0, 0, SHEET.w, SHEET.h);
   return { width: img.width, height: img.height, data: img.data };
-}
-const tracedArtwork = new WeakMap();
-function traceArtwork(items = stickers) {
-  const results = items.map(k => {
-    const key = [k.x, k.y, k.s, k.stretchX, k.stretchY, k.rot, k.marginMm, k.cutHoles, settings.knifePressure].join(',');
-    const cached = tracedArtwork.get(k);
-    if (cached?.key === key && cached.bmp === k.bmp) return cached.result;
-    const result = traceSheet(compositeRaster([k]), { ...settings, marginMm: k.marginMm, cutHoles: k.cutHoles });
-    tracedArtwork.set(k, { key, bmp: k.bmp, result });
-    return result;
-  });
-  return combineCuts(results, settings.knifePressure);
 }
 function runTrace() {
   clearTimeout(traceTimer);
@@ -380,41 +356,104 @@ function renderList() {
     const link = document.createElement('button'); link.className = 'btn'; link.textContent = k.linked ? 'W / H linked' : 'W / H unlinked';
     link.setAttribute('aria-label', `Link width and height for ${k.name}`); link.setAttribute('aria-pressed', String(k.linked));
     link.dataset.focusKey = `${k.id}-link`; link.onclick = () => { k.linked = !k.linked; renderList(); };
-    const borderLabel = document.createElement('label'); borderLabel.textContent = 'White border · mm';
+    const borderLabel = document.createElement('label'); borderLabel.textContent = 'Border · mm';
     const border = document.createElement('input'); border.type = 'number'; border.min = 0; border.max = 10; border.step = .5; border.value = k.marginMm;
-    border.setAttribute('aria-label', `White border for ${k.name} in millimeters`); border.dataset.focusKey = `${k.id}-border`;
+    border.setAttribute('aria-label', `${k.borderColor ? 'Print' : 'White'} border for ${k.name} in millimeters`); border.dataset.focusKey = `${k.id}-border`;
     border.onchange = () => { k.marginMm = Math.max(0, Math.min(10, +border.value || 0)); if (!k.sheet) { fitScale(k); clampInto(k); } changed(); };
     borderLabel.append(border);
     const holeLabel = document.createElement('label'); holeLabel.className = 'hole-option';
     const holes = document.createElement('input'); holes.type = 'checkbox'; holes.checked = k.cutHoles;
     holes.setAttribute('aria-label', `Cut inner holes for ${k.name}`); holes.dataset.focusKey = `${k.id}-holes`;
     holes.onchange = () => { k.cutHoles = holes.checked; changed(); };
-    holeLabel.append(holes, 'Cut inner holes'); imageOptions.append(link, borderLabel, holeLabel);
+    holes.disabled = !!k.cutlines;
+    holeLabel.append(holes, 'Cut inner holes');
+    imageOptions.append(link, borderLabel);
+    const inspector = $('inspector').content.cloneNode(true);
+    const field = name => inspector.querySelector('.'+name);
+    const color = field('border-color'), pos = field('position'), crop = field('crop'), fill = field('fill'), fillColor = field('fill-color');
+    color.value = k.borderColor ?? '#ffffff';
+    color.oninput = () => { k.borderColor = color.value; render(); };
+    pos.value = k.borderPosition ?? 'outside';
+    pos.onchange = () => { k.borderPosition = pos.value; if (!k.sheet) {fitScale(k); clampInto(k);} changed(); };
+    crop.checked = !!k.crop;
+    crop.disabled = fill.disabled = !!k.cutlines && !k.cutlines.some(p=>p.closed);
+    crop.onchange = () => { k.crop = crop.checked; render(); };
+    fill.checked = !!k.fillColor;
+    fillColor.value = k.fillColor ?? '#f4cb80';
+    fillColor.disabled = fill.disabled;
+    fill.onchange = () => { if (fill.checked) k.fillColor=fillColor.value; else delete k.fillColor; render(); };
+    fillColor.oninput = () => { fill.checked=true; k.fillColor=fillColor.value; render(); };
+    field('nodes').textContent = k.cutlines ? `Edit cutlines · ${k.cutlines.length} custom` : 'Edit cutlines';
+    field('nodes').onclick = () => editPaths(k);
+    field('nodes').disabled = !!importedCut;
+    field('reset').hidden = !k.cutlines || k.template;
+    field('reset').onclick = () => { if (confirm('Discard custom cutlines for this sticker?')) { delete k.cutlines; changed(); } };
+    imageOptions.append(inspector,holeLabel);
     mid.querySelector('.dims').remove(); angleLabel.remove();
     const meta = document.createElement('span'); meta.className = 'item-meta'; meta.textContent = k === selected ? 'Selected artwork' : 'Select to edit'; mid.append(meta);
     const background = document.createElement('div'); background.className = 'background-tools';
     const removeBg = document.createElement('button'); removeBg.className = 'btn';
     removeBg.textContent = 'Remove background'; removeBg.setAttribute('aria-label', `Remove background from ${k.name}`);
     removeBg.dataset.focusKey = `${k.id}-background`; removeBg.disabled = backgroundBusy || !!printing;
-    removeBg.onclick = () => editBackground(k, k.backgroundTolerance ?? 32);
-    background.append(removeBg);
+    removeBg.onclick = () => editBackground(k);
+    const solid = document.createElement('button');
+    solid.className = 'btn'; solid.textContent = 'Remove solid color';
+    solid.disabled = removeBg.disabled;
+    solid.onclick = () => editBackground(k, k.backgroundTolerance ?? 32);
+    background.append(removeBg, solid);
     if (k.originalBackground) {
       const restore = document.createElement('button'); restore.className = 'btn'; restore.textContent = 'Restore original';
       restore.disabled = backgroundBusy || !!printing; restore.dataset.focusKey = `${k.id}-restore`;
       restore.onclick = () => { Object.assign(k, k.originalBackground); delete k.originalBackground; delete k.backgroundTolerance; changed(); };
       const label = document.createElement('label'); label.textContent = 'Tolerance';
-      const tolerance = document.createElement('input'); tolerance.type = 'range'; tolerance.min = 0; tolerance.max = 100; tolerance.value = k.backgroundTolerance;
+      const tolerance = document.createElement('input'); tolerance.type = 'range'; tolerance.min = 0; tolerance.max = 100; tolerance.value = k.backgroundTolerance ?? 32;
       tolerance.setAttribute('aria-label', `Background tolerance for ${k.name}`); tolerance.disabled = backgroundBusy || !!printing;
       tolerance.dataset.focusKey = `${k.id}-tolerance`;
       tolerance.onchange = () => editBackground(k, +tolerance.value);
-      label.append(tolerance); background.append(restore, label);
+      label.textContent = 'Solid color tolerance'; label.append(tolerance); background.append(restore, label);
     }
-    const help = document.createElement('span'); help.className = 'hint'; help.textContent = 'For solid backgrounds · processed on your device'; background.append(help);
-    li.append(th, mid, fields, imageOptions, acts, background);
+    const help = document.createElement('span'); help.className = 'hint'; help.textContent = 'Subject detection runs locally. Use solid color for flat backgrounds.'; background.append(help);
+    li.append(th, mid, fields, imageOptions);
+    if (!k.template) li.append(background);
+    li.append(acts);
     ul.append(li);
   }
   if (focusKey) (ul.querySelector(`[data-focus-key="${focusKey}"]`) ?? ul.querySelector('.name') ?? $('addBtn')).focus({ preventScroll: true });
 }
+
+async function editPaths(k) {
+  try {
+    const lines = k.cutlines ?? stickerPaths(k, traceItems([k],{...settings,mode:'kiss'}).contours);
+    const result = await editCutlines(k.bmp, lines, {widthMm:k.sw*k.s*k.stretchX/PX_PER_MM, heightMm:k.sh*k.s*k.stretchY/PX_PER_MM});
+    if (!result) return;
+    k.cutlines = result;
+    if (!result.some(p=>p.closed)) { delete k.fillColor; delete k.crop; }
+    changed();
+  } catch(e) { showError(e.message); }
+}
+
+$('templateBtn').onclick = async () => {
+  try {
+    const width=SHEET.w-2*EDGE, height=SHEET.h-2*EDGE;
+    const canvas = new OffscreenCanvas(width,height);
+    const lines = await editCutlines(canvas, [], {widthMm:width/PX_PER_MM,heightMm:height/PX_PER_MM});
+    if (!lines?.length) return;
+    const points=lines.flatMap(l=>l.points);
+    const xs=points.map(p=>p[0]), ys=points.map(p=>p[1]);
+    const x=Math.min(...xs), y=Math.min(...ys), w=Math.max(.001,Math.max(...xs)-x), h=Math.max(.001,Math.max(...ys)-y);
+    for (const line of lines) line.points=line.points.map(([u,v])=>[(u-x)/w,(v-y)/h]);
+    const sw=Math.ceil(w*width), sh=Math.ceil(h*height);
+    if (stickers.length>=500 || stickers.reduce((n,k)=>n+k.sw*k.sh*(k.originalBackground?2:1),0)+sw*sh>64000000) throw new Error('The template exceeds this sheet’s artwork limit.');
+    const g=new OffscreenCanvas(sw,sh).getContext('2d');
+    g.fillStyle='white'; g.fillRect(0,0,sw,sh);
+    const k={id:nextId++,name:'Custom template',template:true,bmp:g.canvas.transferToImageBitmap(),sw,sh,s:1,rot:0,x:0,y:0,
+      stretchX:w*width/sw,stretchY:h*height/sh,linked:true,cutlines:lines,cutHoles:false,marginMm:0};
+    const spot=findSpot(sw,sh,stickers,k);
+    if (spot) Object.assign(k,spot);
+    else { clampInto(k); showError('Template overlaps other artwork. Arrange your sheet before printing.'); }
+    stickers.push(k); selected=k; changed();
+  } catch(e) { showError(e.message); }
+};
 
 async function editBackground(k, tolerance) {
   if (backgroundBusy || printing || projectBusy) return;
@@ -428,7 +467,8 @@ async function editBackground(k, tolerance) {
     if (k.sw * k.sh > 16000000) throw new Error('Resize this image below 16 megapixels before removing its background.');
     const canvas = new OffscreenCanvas(k.sw, k.sh), context = canvas.getContext('2d', { willReadFrequently: true });
     context.drawImage(original.bmp, 0, 0);
-    const result = removeBackground(context.getImageData(0, 0, k.sw, k.sh), tolerance);
+    const image = context.getImageData(0, 0, k.sw, k.sh);
+    const result = tolerance === undefined ? await segmentBackground(image) : removeBackground(image, tolerance);
     if (!result.removed) throw new Error('No edge background found. This image may already be transparent.');
     const shape = alphaRuns({ width: k.sw, height: k.sh, data: result.data }, CUT_DEFAULTS.alphaThreshold);
     if (!shape.length) throw new Error('This would remove the entire image. Try an image with a distinct subject and background.');
@@ -595,7 +635,9 @@ $('clearBtn').onclick = () => {
   if (printing || importing || backgroundBusy || projectBusy) return;
   if ((stickers.length || importedCut) && !confirm('Remove all artwork and imported cuts from the sheet?')) return;
   importedCut = null; updateCutSource();
+  projectPressure=null;
   stickers = []; selected = null; drag = null; dragPreview = null; cut = null;
+  clearMask();
   cg.clearRect(0, 0, SHEET.w, SHEET.h);
   $('notice').textContent = '';
   $('importStatus').textContent = 'Add individual stickers or a complete sheet.';
@@ -610,14 +652,45 @@ function updateCutSource() {
     ? `${importedCut.name} · pressure ${importedCut.knifePressure}. Fixed sheet paths replace automatic outlines. Load matching artwork; border/hole controls do not change this file.`
     : '';
 }
-$('autoCutBtn').onclick = () => { if (printing) return; importedCut = null; updateCutSource(); scheduleTrace(0); };
+$('autoCutBtn').onclick = () => { if (printing) return; importedCut = null; updateCutSource(); renderList(); scheduleTrace(0); };
 
 /* ═══ cut settings ═══ */
-$('kp').value = settings.knifePressure;
+const materials = store.get('materials', []);
+const custom = new Set(Array.isArray(materials) ? materials.filter(m=>typeof m==='string' && m.trim() && m.length<=60) : []);
+const keyFor = c => c?.key ?? 'offline';
+const lookup = (c, opts) => pressure(store, keyFor(c),opts.material,opts.mode,opts.knifePressure);
+const alignment = c => store.get('alignment.'+c.key, null) ?? {dx:0,dy:0};
+let projectPressure=null;
+function syncProfile(useStored=true) {
+  const {material,mode}=settings;
+  $('material').replaceChildren(...[...new Set([...presets.keys(),...custom,material])].map(m=>new Option(m,m)));
+  $('material').value=material;
+  $('mode').value=mode;
+  if (useStored) {
+    const saved=projectPressure?.material===material && projectPressure.mode===mode ? projectPressure.knifePressure : undefined;
+    settings.knifePressure=lookup(conn,{material,mode,knifePressure:saved ?? lookup(null,{material,mode})});
+  }
+  $('kp').value=settings.knifePressure;
+  $('pressureHelp').textContent = (material==='Liene sticker sheets' ? 'Liene starting pressures are 42 kiss and 53 perf.' : 'Test these starting pressures on one sheet first.') +
+    (mode==='perf' ? ' Perforation can wear the cutting strip.' : '');
+  const offset=conn && alignment(conn);
+  $('profileNote').textContent = conn ? `Pressure edits save for ${conn.label} and this material. Alignment ${offset.dx} / ${offset.dy} mm.` : 'Connect a printer to fine-tune its pressure and alignment.';
+  scheduleTrace(0);
+}
+$('newMaterial').onclick = () => {
+  const name = prompt('Material name (up to 60 characters)')?.trim();
+  if (!name) return;
+  if (name.length>60) return showError('Use a material name of up to 60 characters.');
+  if (!presets.has(name)) { custom.add(name); store.set('materials',[...custom]); }
+  settings.material=name; syncProfile();
+};
+$('material').onchange = () => {settings.material=$('material').value; syncProfile();};
+$('mode').onchange = () => {settings.mode=$('mode').value; syncProfile();};
 $('kp').onchange = () => {
-  settings.knifePressure = Math.max(1, Math.min(100, Math.round(+$('kp').value || 42)));
-  $('kp').value = settings.knifePressure;
-  store.set('kp', settings.knifePressure);
+  if (!$('kp').value || !$('kp').checkValidity()) { $('kp').value=settings.knifePressure; return; }
+  settings.knifePressure=+$('kp').value;
+  if (!conn) projectPressure={...settings};
+  store.set(JSON.stringify(['pressure',keyFor(conn),settings.material,settings.mode]),settings.knifePressure);
   scheduleTrace(0);
 };
 $('showCut').checked = settings.showCut;
@@ -660,8 +733,10 @@ async function loadProject(file) {
     stickers = result.items.map(k => ({...k,id:nextId++}));
     selected = null;
     importedCut = result.importedCut;
+    projectPressure=result.settings;
     Object.assign(settings, result.settings);
-    $('kp').value = settings.knifePressure; $('showCut').checked = settings.showCut;
+    if (conn && !importedCut) settings.knifePressure=lookup(conn,settings);
+    syncProfile(false); $('showCut').checked = settings.showCut;
     updateCutSource(); $('notice').textContent = '';
     changed(); runTrace();
   } catch (e) { showError(`Open failed: ${e.message} Your current layout is unchanged.`); }
@@ -671,7 +746,8 @@ $('openProjectBtn').onclick = () => $('projectFile').click();
 $('projectFile').onchange = e => { const file = e.target.files[0]; if (file) loadProject(file); e.target.value = ''; };
 
 /* ═══ printer ═══ */
-let conn = null; // {io, close, device, px: PixCut, info}
+const printers = [];
+let conn = null;
 let printing = null; // {abort: AbortController, jobId}
 let pollTimer = 0;
 let connecting = false;
@@ -686,66 +762,252 @@ function setPill(text, mode) {
 }
 const MEDIA = { 5013: '4×7 sticker', 5012: '4×6 photo' };
 
-async function connect(dev) {
-  $('notice').textContent = '';
-  connecting = true;
-  updateButtons();
+function selectPrinter(c) {
+  conn = c;
+  if (bulk.open && !printing) queueSummary();
+  $('devices').hidden = !c;
+  $('printer').replaceChildren(...printers.map((p,i)=>new Option(p.label,String(i))));
+  $('printer').selectedIndex=printers.indexOf(c);
+  setPill(c ? c.label : 'Printer not connected');
+  syncProfile();
+  pollStatus();
+}
+$('printer').onchange = () => selectPrinter(printers[$('printer').selectedIndex]);
+
+async function connect(dev,transport='usb') {
+  if (printers.some(p=>p.device===dev)) return;
   let c;
   try {
-    c = await usb.openPrinter(dev);
-    const px = new PixCut(c.io);
-    const info = await px.identify();
-    conn = { ...c, px, info };
-    await pollStatus();
-  } catch (e) {
-    await c?.close();
-    showError(`connect failed: ${e.message}${/access denied|Unable to claim/i.test(e.message) ? ' (is the Liene app or another tab using the printer?)' : ''}`);
-    setPill('Printer not connected');
-    conn = null;
-  }
-  connecting = false;
-  updateButtons();
-}
-async function disconnect() {
-  clearTimeout(pollTimer);
-  const c = conn;
-  conn = null;
-  await c?.close();
-  setPill('Printer not connected');
-  updateButtons();
-}
-async function pollStatus() {
-  clearTimeout(pollTimer);
-  if (!conn) return;
-  if (!printing) {
-    try {
-      const s = await conn.px.status();
-      const media = MEDIA[conn.info['media-size']] ?? `media ${conn.info['media-size']}`;
-      const alert = s.alerts.length ? ` · ${describeAlerts(s.alerts)}` : '';
-      setPill(`${conn.info.model} · ${s.label}${alert}`, s.state === 40 ? 'busy' : 'on');
-      conn.status = s;
-      $('connectBtn').title = `${conn.info.sku} · fw ${conn.info['firmware-revision']} · ${media}`;
-    } catch (e) {
-      showError(`status: ${e.message}`);
+    if (transport==='usb') {
+      c=await usb.openPrinter(dev);
+      c.px=new PixCut(c.io);
+      c.info=await c.px.identify();
+    } else c=await wireless.openPrinter(dev);
+    const serial=String(c.info['serial-number'] || dev.serialNumber || dev.id || '').trim();
+    if (!serial || serial==='[object Object]') throw new Error('Missing printer identity. Reconnect the printer.');
+    c.key='printer.'+serial;
+    if (printers.some(p=>p.key===c.key)) throw new Error('This printer is already connected.');
+    c.label=`${c.info.model} · ${serial.slice(-5)} · ${transport.toUpperCase()}`;
+    if (transport!=='usb') {
+      const event=transport==='classic'?'disconnect':'gattserverdisconnected';
+      const lost=()=>disconnect(c);
+      dev.addEventListener(event,lost);
+      c.unlisten=()=>dev.removeEventListener(event,lost);
     }
+    printers.push(c);
+    selectPrinter(c);
+  } catch(e) {
+    await c?.close().catch(()=>{});
+    throw e;
   }
-  pollTimer = setTimeout(pollStatus, 4000);
+}
+async function disconnect(c) {
+  if (!printers.includes(c)) return;
+  printers.splice(printers.indexOf(c),1);
+  c.unlisten?.();
+  printing?.abort.abort();
+  if ($('calDialog').open && c===conn) $('calDialog').close();
+  selectPrinter(c===conn ? printers[0] ?? null : conn);
+  await c.close().catch(e=>showError(e.message));
 }
 
-$('connectBtn').onclick = async () => {
-  if (!usb.supported() || connecting) return;
-  if (conn) return disconnect();
-  connecting = true;
-  updateButtons();
-  try { await connect(await usb.requestPrinter()); }
-  catch (e) { showError(e.name === 'NotFoundError' ? 'No printer selected. Connect by USB, then choose Connect printer to try again.' : e.message); }
-  finally { connecting = false; updateButtons(); }
+async function pollStatus() {
+  clearTimeout(pollTimer);
+  const c=conn;
+  if (!c || printing) return;
+  try {
+    const s=await c.px.status();
+    if (conn!==c || printing) return;
+    const alert=s.alerts.length ? ' · '+describeAlerts(s.alerts) : '';
+    setPill(`${c.label} · ${s.label}${alert}`,s.state===40?'busy':'on');
+    $('connectBtn').title=`${c.info.sku} · fw ${c.info['firmware-revision']} · ${MEDIA[c.info['media-size']] ?? 'Check media'}`;
+  } catch(e) { if (conn===c) showError('Status: '+e.message); }
+  if (c===conn && !printing) pollTimer=setTimeout(pollStatus,4000);
+}
+async function addPrinter(device) {
+  if (connecting || printing) return;
+  $('notice').textContent='';
+  connecting=true; updateButtons();
+  const mode=device?'usb':$('transport').value;
+  try {
+    const dev=device ?? (mode==='usb' ? await usb.requestPrinter() :
+      (!printers.length && await wireless.findGranted(mode)) || await wireless.requestPrinter(mode));
+    await connect(dev,mode);
+  } catch(e) {
+    showError(e.name==='NotFoundError' ? 'No printer selected.' : 'Connect failed: '+e.message);
+  } finally { connecting=false; updateButtons(); }
+}
+$('transport').onchange=updateButtons;
+$('connectBtn').onclick=()=>conn ? disconnect(conn) : addPrinter();
+$('addPrinter').onclick=()=>addPrinter();
+
+const cal=$('calDialog');
+const readings=['A · left ruler','B · right ruler','C · left ruler','D · right ruler'].map(text=>{
+  const row=document.createElement('div'), label=document.createElement('label'), input=document.createElement('input');
+  row.className='row'; input.id='reading'+text[0];
+  label.textContent=text+' (mm)'; label.htmlFor=input.id;
+  Object.assign(input,{type:'number',min:-5,max:5,step:.1,required:true});
+  input.oninput=previewCorrection;
+  row.append(label,input); $('readings').append(row);
+  return input;
+});
+function previewCorrection() {
+  $('applyCal').disabled=readings.some(el=>!el.validity.valid);
+  $('correction').textContent='';
+  if ($('applyCal').disabled) return;
+  const offset=correction(readings.map(el=>el.valueAsNumber));
+  $('correction').textContent=`Move cuts by X ${offset.dx.toFixed(2)} mm and Y ${offset.dy.toFixed(2)} mm.`;
+  return offset;
+}
+function saveOffset(offset) {
+  if (!offset || !conn) return;
+  store.set('alignment.'+conn.key,offset);
+  const saved=alignment(conn);
+  if (saved.dx!==offset.dx || saved.dy!==offset.dy) { $('calStatus').textContent='Could not save alignment. Allow local storage.'; return; }
+  cal.close(); syncProfile(false);
+}
+$('calibrate').onclick=()=>{
+  const offset=alignment(conn);
+  $('calInfo').textContent=`${conn.label} · ${settings.material} · current X ${offset.dx} mm, Y ${offset.dy} mm`;
+  $('calStart').hidden=false; $('calMeasure').hidden=true;
+  $('calStatus').textContent='';
+  for(const el of readings) el.value='';
+  previewCorrection(); cal.showModal();
 };
+$('measure').onclick=()=>{ $('calStart').hidden=true; $('calMeasure').hidden=false; readings[0].focus(); };
+$('applyCal').onclick=()=>saveOffset(previewCorrection());
+$('clearCal').onclick=()=>saveOffset({dx:0,dy:0});
+$('closeCal').onclick=()=>printing ? printing.abort.abort() : cal.close();
+cal.oncancel=e=>{if(printing) e.preventDefault();};
+$('testPrint').onclick=async()=>{
+  const c=conn, abort=new AbortController();
+  printing={abort}; updateButtons();
+  $('testPrint').disabled=$('measure').disabled=$('clearCal').disabled=true;
+  $('closeCal').textContent='Cancel test';
+  try {
+    const kp=settings.mode==='kiss' ? settings.knifePressure : lookup(c,{material:settings.material,mode:'kiss'});
+    const test=testSheet(kp), job=snapshotPrint(test.raster,test.cut);
+    const res=await c.px.printAndCut(await buildJpeg(job.raster),job.plt,{signal:abort.signal,onStatus:s=>$('calStatus').textContent=s.text});
+    if (!res.cut) throw new Error('No cut reported. Check your sheet before measuring.');
+    $('calStatus').textContent=''; $('measure').onclick();
+  } catch(e) { $('calStatus').textContent=e.message; }
+  finally {
+    $('testPrint').disabled=$('measure').disabled=$('clearCal').disabled=false;
+    $('closeCal').textContent='Close'; printing=null; updateButtons(); pollStatus();
+  }
+};
+
+const queue=[], bulk=$('bulkDialog');
+function queueSummary() {
+  $('queueDevices').textContent=printers.length ? printers.map(c=>c.label).join(' • ') : 'Connect a printer before starting the queue.';
+  $('queueStart').disabled=!printers.length || !queue.length || queue.some(r=>!r.input.validity.valid);
+  $('queueStatus').textContent=queue.length ? `${queue.reduce((n,r)=>n+Number(r.input.value),0)} sheets queued` : '';
+}
+$('bulk').onclick=()=>{ queueSummary(); bulk.showModal(); };
+$('queueAdd').onclick=()=>$('bulkFiles').click();
+$('bulkFiles').onchange=()=>{
+  for (const file of $('bulkFiles').files) {
+    if (!/\.lienecut$/i.test(file.name)) { $('queueStatus').textContent='Choose saved .lienecut files.'; break; }
+    const el=document.createElement('div'), label=document.createElement('label'), input=document.createElement('input');
+    const remove=document.createElement('button'), status=document.createElement('small');
+    const row={file,input,status,el};
+    el.className='row'; label.textContent=file.name;
+    Object.assign(input,{type:'number',value:1,min:1,max:999,step:1,required:true});
+    input.setAttribute('aria-label','Sheets for '+file.name); input.oninput=queueSummary;
+    remove.className='btn'; remove.textContent='Remove';
+    remove.onclick=()=>{queue.splice(queue.indexOf(row),1); el.remove(); queueSummary();};
+    el.append(label,input,remove,status); $('queueList').append(el); queue.push(row);
+    queueSummary();
+  }
+  $('bulkFiles').value='';
+};
+bulk.oncancel=e=>{if(printing) e.preventDefault();};
+$('queueClose').onclick=()=>printing ? printing.abort.abort() : bulk.close();
+
+async function prepareRow(row,devices) {
+  const project=await openProject(row.file);
+  const {items,settings:opts,importedCut:fixed}=project;
+  try {
+    if (!items.length) throw new Error('Project contains no artwork.');
+    const cut=fixed ?? traceItems(items,opts);
+    const {raster}=snapshotPrint(compositeRaster(items),cut);
+    const jpeg=await buildJpeg(raster);
+    const files=new Map(), pressures=[];
+    for (const c of devices) {
+      const kp=fixed?.knifePressure ?? lookup(c,opts);
+      pressures.push(c.label+' KP'+kp);
+      const adjusted=fixed ?? alignedCut(combineCuts([cut],kp),alignment(c));
+      files.set(c,new TextEncoder().encode(adjusted.plt));
+    }
+    row.status.textContent=opts.material+' · '+(fixed?'fixed paths':opts.mode+' cut')+' · '+pressures.join(', ');
+    return {jpeg,files,material:opts.material};
+  } finally {
+    clearMask();
+    cg.clearRect(0,0,SHEET.w,SHEET.h);
+    for (const k of items) { k.bmp.close(); k.originalBackground?.bmp.close(); }
+  }
+}
+$('queueStart').onclick=async()=>{
+  if (printing || !queue.length || !printers.length) return;
+  const devices=[...printers], abort=new AbortController(), {signal}=abort;
+  printing={abort}; updateButtons();
+  $('queueStart').disabled=$('queueAdd').disabled=$('bulkFiles').disabled=true;
+  $('queueList').inert=true; $('queueClose').textContent='Stop queue';
+  let totalBytes=0, completed=0;
+  const batches=new Map();
+  try {
+    for (const row of queue) {
+      signal.throwIfAborted();
+      row.count=row.input.valueAsNumber; row.done=0;
+      $('queueStatus').textContent='Checking '+row.file.name;
+      row.job=await prepareRow(row,devices);
+      if (!batches.has(row.job.material)) batches.set(row.job.material,[]);
+      batches.get(row.job.material).push(row);
+      totalBytes+=row.job.jpeg.length+[...row.job.files.values()].reduce((n,f)=>n+f.length,0);
+      if (totalBytes>128*1024*1024) throw new Error('Prepared jobs exceed 128 MiB. Split the queue into smaller batches.');
+    }
+    signal.throwIfAborted();
+    const total=queue.reduce((n,r)=>n+r.count,0);
+    async function send(c,row) {
+      const {jpeg,files}=row.job;
+      const result=await c.px.printAndCut(jpeg,files.get(c),{signal,onStatus:s=>{
+        row.status.textContent=`${row.done}/${row.count} · ${c.label} · ${s.text}`;
+      }});
+      if (!result.cut) throw new Error('Cut unconfirmed on '+c.label+'. Check the sheet.');
+      row.status.textContent=`${++row.done}/${row.count} completed`;
+      $('queueStatus').textContent=`${++completed} of ${total} sheets complete`;
+    }
+    for (const [material,rows] of batches) {
+      signal.throwIfAborted();
+      const sheets=rows.reduce((n,r)=>n+r.count,0);
+      if (!confirm(`Load ${material} in all ${devices.length} printer(s). Print ${sheets} sheet(s) for this material?\n\n`+
+        rows.map(row=>row.file.name+' × '+row.count+' · '+row.status.textContent).join('\n'))) {
+        abort.abort(); signal.throwIfAborted();
+      }
+      $('queueStatus').textContent=`Printing ${completed} of ${total} sheets`;
+      await dispatch(rows,devices,send,signal);
+    }
+    queue.length=0; $('queueList').replaceChildren();
+  } catch(e) {
+    $('queueStatus').textContent=`${completed} completed. ${signal.aborted?'Queue stopped.':e.message} Check printers before restarting.`;
+    for (const row of [...queue]) if (row.done) {
+      if (row.done===row.count) { row.el.remove(); queue.splice(queue.indexOf(row),1); }
+      else row.input.value=row.count-row.done;
+    }
+  } finally {
+    for (const row of queue) { delete row.job; row.done=0; }
+    printing=null; $('queueList').inert=false;
+    $('queueAdd').disabled=$('bulkFiles').disabled=false;
+    $('queueStart').disabled=!queue.length || !printers.length;
+    $('queueClose').textContent='Close'; updateButtons(); pollStatus();
+  }
+};
+
 
 $('printBtn').onclick = async () => {
   if (!conn || !cut?.plt || printing) return;
   const abort = new AbortController();
-  printing = { abort, jobId: null };
+  printing = { abort };
   updateButtons();
   setPill(`${conn.info.model} · printing`, 'busy');
   const bar = $('progress').firstElementChild;
@@ -754,13 +1016,12 @@ $('printBtn').onclick = async () => {
     if (cutStale) runTrace();
     if (!cut?.plt) throw new Error('No valid cut path. Review your artwork and try again.');
     const printer = conn.px;
-    const {raster, plt} = snapshotPrint(compositeRaster(), cut);
+    const {raster, plt} = snapshotPrint(compositeRaster(), importedCut ? cut : alignedCut(cut,alignment(conn)));
     const jpeg = await buildJpeg(raster);
     abort.signal.throwIfAborted();
     const res = await printer.printAndCut(jpeg, plt, {
       signal: abort.signal,
       onStatus: (s) => {
-        if (s.jobId) printing.jobId = s.jobId;
         $('jobText').textContent = s.text;
         if (s.progress != null) bar.style.width = `${Math.round(s.progress * 100)}%`;
         else if (s.phase === 'run') bar.style.width = '100%';
@@ -782,20 +1043,26 @@ $('printBtn').onclick = async () => {
 $('cancelBtn').onclick = async () => {
   if (!printing) return;
   printing.abort.abort();
-  if (printing.jobId && conn) {
-    try { await conn.px.cancel(printing.jobId); $('jobText').textContent = 'Cancellation requested.'; } catch (e) { showError(`cancel: ${e.message}`); }
-  }
+  $('jobText').textContent='Cancellation requested.';
 };
 
 function updateButtons() {
-  $('list').inert = !!printing;
+  const busy=!!printing || !!importing || backgroundBusy || projectBusy;
+  $('list').inert = !!printing || projectBusy;
+  $('templateBtn').disabled=busy || !!importedCut;
+  $('bulk').disabled=busy || connecting;
+  $('printer').disabled=$('transport').disabled=$('calibrate').disabled=busy || connecting;
+  $('material').disabled=$('newMaterial').disabled=$('mode').disabled=busy || !!importedCut;
+  const mode=$('transport').value;
+  const supported=mode==='usb'?usb.supported():wireless.supported(mode);
+  $('addPrinter').disabled=busy || connecting || !supported;
   $('kp').disabled = !!printing || !!importedCut;
   const hasPaths = !!cut?.plt && !cutStale && !importing && !backgroundBusy;
   const hasCut = hasPaths && stickers.length > 0;
   $('autoCutBtn').disabled = !!printing || !!importing || projectBusy;
   $('saveProjectBtn').disabled = cutStale || (!stickers.length && !importedCut) || !!printing || !!importing || backgroundBusy || projectBusy;
   $('openProjectBtn').disabled = !!printing || !!importing || backgroundBusy || projectBusy;
-  $('printBtn').disabled = !conn || !hasCut || !!printing || projectBusy;
+  $('printBtn').disabled = !conn || !hasCut || !!printing || projectBusy || connecting;
   $('printBtn').title = !conn ? 'connect the printer first' : !hasCut ? 'add a sticker first' : '';
   $('cancelBtn').hidden = !printing;
   $('progress').hidden = !printing;
@@ -804,7 +1071,7 @@ function updateButtons() {
   $('addBtn').disabled = $('emptyAddBtn').disabled = !!importing || !!printing || backgroundBusy || projectBusy;
   $('printHint').textContent = printing ? 'Your job is in progress. Keep this tab open.' : importing ? 'Opening artwork…' : !conn ? 'Connect your printer to print. You can still save your project.' : !hasCut ? 'Add artwork and wait for a valid cut preview.' : 'Ready to print on 4 × 7 in sticker paper.';
   $('connectBtn').textContent = connecting ? 'Connecting…' : conn ? 'Disconnect' : 'Connect printer';
-  $('connectBtn').disabled = !usb.supported() || !!printing || connecting;
+  $('connectBtn').disabled = (!conn && !supported) || busy || connecting;
 }
 
 if (!usb.supported()) {
@@ -815,13 +1082,20 @@ if (!usb.supported()) {
     : 'USB needs a secure page: open LieneCut over https or localhost.';
 } else {
   navigator.usb.addEventListener('disconnect', (e) => {
-    if (conn && e.device === conn.device) { conn = null; printing?.abort.abort(); clearTimeout(pollTimer); setPill('Printer not connected'); updateButtons(); }
+    const c=printers.find(p=>p.device===e.device); if(c) disconnect(c);
   });
   navigator.usb.addEventListener('connect', async (e) => {
-    if (!conn && !connecting && e.device.vendorId === 0x302c) connect(e.device);
+    if (!connecting && !printing && !document.querySelector('dialog[open]') && e.device.vendorId===0x302c && e.device.productId===0x3101) await addPrinter(e.device);
   });
-  usb.findGranted().then((d) => d && !conn && !connecting && connect(d)).catch(() => showError('Printer access is unavailable. Try Connect printer again.'));
+  usb.findGranted().then(async devices=>{
+    for (const d of devices) {
+      if (connecting || printing || document.querySelector('dialog[open]')) break;
+      await addPrinter(d);
+    }
+  }).catch(()=>showError('Printer access is unavailable. Try Connect printer again.'));
 }
 window.addEventListener('beforeunload', (e) => { if (printing) e.preventDefault(); });
 
+settings.knifePressure=lookup(null,settings);
+syncProfile(false);
 changed();
